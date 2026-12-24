@@ -478,8 +478,8 @@ def make_flight_profile_fig(df_1hz: pd.DataFrame, title_name: str, wind_model: s
 # =====================================================================
 # Streamlit Web UI
 # =====================================================================
-st.set_page_config(page_title="FR24 Easy Panel 2.1", page_icon="✈️", layout="wide")
-st.title("✈️ FR24 Easy Panel 2.1 — Cruise Filter, Validation & Resampler")
+st.set_page_config(page_title="FR24 DATA PREPARE", page_icon="✈️", layout="wide")
+st.title("✈️ FR24 DATA PREPARE — Cruise Filter, Validation & Resampler")
 st.caption("อัปโหลดไฟล์ CSV จาก Flightradar24 เพื่อกรองช่วง Cruise, ดึงข้อมูลลมแปลงเป็น TAS, ตัด Spike/Smooth และ Resample พร้อมดาวน์โหลดเป็น Excel/CSV")
 
 with st.sidebar:
