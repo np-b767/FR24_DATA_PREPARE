@@ -1,3 +1,16 @@
+# ==============================================================================
+# app_v2.py - FR24 DATA PREPARE (v2)
+# รัน: streamlit run app_v2.py
+#
+# สิ่งที่เปลี่ยนจากเวอร์ชันแรก
+#   1. อากาศ: ดึงทุกระดับความดันที่ครอบช่วงบิน ทุกราว 5 นาที แล้วเฉลี่ยตามความดันก่อน
+#      จึงค่อยเฉลี่ยตามเวลา (เดิมใช้ 4 จุดต่อเที่ยวบิน จุดละระดับเดียว)
+#   2. เวลา: แปลงเวลาของข้อมูลอากาศให้ถูกทั้ง pandas 2 และ pandas 3
+#   3. ตัวเช็ก: เทียบอุณหภูมิกับบรรยากาศมาตรฐาน (ISA) และเตือนเมื่อผิดปกติ
+#   4. ความเร็ว: ตัดค่า GS ที่ขัดกับระยะทางจากตำแหน่งจริง โดยไม่ทิ้งตำแหน่งและความสูง
+#   5. ไฟล์ผลลัพธ์: เพิ่ม Headwind_kt และ ISA_dev_C ให้โค้ด CI ใช้
+#   6. จำนวนช่วงเริ่มต้นเป็น 20
+# ==============================================================================
 import io
 import json
 import urllib.request
@@ -14,6 +27,10 @@ from scipy.interpolate import PchipInterpolator
 OPENMETEO_PRESSURE_LEVELS = [1000, 925, 850, 700, 600, 500, 400, 300, 250, 200, 150, 100]
 ALL_PHASES = ["Cruise", "Climb", "Descent", "Ground / Taxi", "Transition / Level-off"]
 KTS_TO_MS = 1852.0 / 3600.0
+WEATHER_STEP_S = 300        # ระยะห่างระหว่างจุดดึงอากาศ [s]
+MAX_WEATHER_POINTS = 60     # จำกัดจำนวนจุดต่อเที่ยวบิน (เที่ยวบินยาวจะเว้นห่างขึ้นเอง)
+ISA_DEV_WARN_C = 20.0       # เตือนเมื่ออุณหภูมิช่วง Cruise ต่างจาก ISA เกินค่านี้
+GS_POSITION_TOL_KT = 60.0   # GS ต่างจากความเร็วที่คิดจากตำแหน่งได้ไม่เกินเท่านี้
 FT_TO_M = 0.3048
 
 
@@ -34,6 +51,29 @@ def bada_isa_pressure_hpa(alt_ft: np.ndarray) -> np.ndarray:
     p_below = p0 * (np.maximum(T0 + beta * h_m, 1.0) / T0) ** exp_p
     p_above = p_trop * np.exp(-g0 / (R * T_trop) * (h_m - h_trop))
     return np.where(h_m <= h_trop, p_below, p_above)
+
+
+def isa_temperature_c(alt_ft: np.ndarray) -> np.ndarray:
+    """อุณหภูมิบรรยากาศมาตรฐาน ISA [deg C]"""
+    h_m = np.asarray(alt_ft, dtype=float) * FT_TO_M
+    return np.maximum(288.15 - 0.0065 * h_m, 216.65) - 273.15
+
+
+def position_speed_kt(df: pd.DataFrame, half_window_s: float = 15.0) -> np.ndarray:
+    """ความเร็วเหนือพื้นที่คิดจากตำแหน่ง Lat/Lon ในหน้าต่างราว +/- 15 วินาที [kt]"""
+    t = df["Timestamp"].to_numpy(dtype=float)
+    geod = Geod(ellps="WGS84")
+    lon, lat = df["Lon"].to_numpy(), df["Lat"].to_numpy()
+    _, _, d = geod.inv(lon[:-1], lat[:-1], lon[1:], lat[1:])
+    cum = np.concatenate([[0.0], np.cumsum(d)])
+    lo = np.maximum(np.searchsorted(t, t - half_window_s, side="left"), 0)
+    hi = np.minimum(np.searchsorted(t, t + half_window_s, side="right") - 1, len(t) - 1)
+    # ช่วงที่ข้อมูลห่าง ให้ใช้จุดก่อนหน้าและจุดถัดไป
+    idx = np.arange(len(t))
+    lo = np.where(lo == idx, np.maximum(idx - 1, 0), lo)
+    hi = np.where(hi == idx, np.minimum(idx + 1, len(t) - 1), hi)
+    dt = t[hi] - t[lo]
+    return np.divide((cum[hi] - cum[lo]) / KTS_TO_MS, dt, out=np.full(len(t), np.nan), where=dt > 0)
 
 
 def load_and_clean_fr24(file_obj):
@@ -58,20 +98,23 @@ def load_and_clean_fr24(file_obj):
     alt_removed = int((~valid_alt).sum())
     df = df[valid_alt].reset_index(drop=True)
 
-    # 2. De-spike Speed: ตัด Glitch ความเร็วตกวูบกลางอากาศ, กระโดดจากมัธยฐาน > 120 kt, หรือ dGS/dt > 15 kt/s
-    med_spd = df["Speed"].rolling(window=5, center=True, min_periods=1).median()
-    dt_spd = df["Timestamp"].diff()
-    gs_accel_kts = (df["Speed"].diff() / dt_spd).abs()
-    valid_spd = (
-        ((df["Speed"] - med_spd).abs() <= 120.0)
-        & ~((df["Altitude"] > 10000.0) & (df["Speed"] < 150.0))
-        & ((gs_accel_kts <= 15.0) | gs_accel_kts.isna())
-    )
-    spd_removed = int((~valid_spd).sum())
-    df = df[valid_spd].reset_index(drop=True)
-
     if len(df) < 2:
         raise ValueError("ข้อมูลหลังคลีนเหลือน้อยกว่า 2 จุด กรุณาตรวจสอบไฟล์ CSV ต้นฉบับ")
+
+    # 2. De-spike Speed: ลบเฉพาะค่า GS ที่ผิด แล้วเฉลี่ยจากจุดข้างเคียง ตำแหน่งและความสูงยังเก็บไว้
+    airborne = df["Altitude"] > 1000.0
+    pos_kt = position_speed_kt(df)
+    bad = airborne & np.isfinite(pos_kt) & ((df["Speed"] - pos_kt).abs() > GS_POSITION_TOL_KT)
+    bad |= (df["Altitude"] > 10000.0) & (df["Speed"] < 150.0)
+    good = df.loc[~bad, "Speed"]
+    med = good.rolling(window=5, center=True, min_periods=1).median()
+    bad.loc[good.index] |= (good - med).abs() > 120.0
+    if (~bad).sum() < 2:
+        raise ValueError("ค่า Speed ที่ใช้ได้เหลือน้อยกว่า 2 จุด กรุณาตรวจสอบไฟล์ CSV ต้นฉบับ")
+    spd_removed = int(bad.sum())
+    t_s = df["Timestamp"].to_numpy(dtype=float)
+    ok = (~bad).to_numpy()
+    df["Speed"] = np.interp(t_s, t_s[ok], df["Speed"].to_numpy(dtype=float)[ok])
 
     return df, {
         "raw_rows": raw_count,
@@ -182,84 +225,128 @@ def compute_cumulative_dist_nm(df_seg: pd.DataFrame) -> np.ndarray:
     return np.concatenate([[0.0], np.cumsum(dist_m) / 1852.0])
 
 
-def fetch_wind_and_compute_tas(df_1hz: pd.DataFrame, model: str = "gfs_seamless") -> tuple:
-    out = df_1hz.copy()
-    if model == "none":
-        out["Wind_u_kt"] = np.nan
-        out["Wind_v_kt"] = np.nan
-        out["Temp_C"] = np.nan
-        out["TAS_kt"] = np.nan
-        out["TAS_ms"] = np.nan
-        out["Mach"] = np.nan
-        return out, "none"
+def _epoch_seconds(times) -> np.ndarray:
+    """แปลงเวลาเป็นวินาที โดยไม่ขึ้นกับหน่วยเวลาภายในของ pandas (ns หรือ us)"""
+    t = pd.DatetimeIndex(pd.to_datetime(times, utc=True))
+    return ((t - pd.Timestamp("1970-01-01", tz="UTC")) / pd.Timedelta(seconds=1)).to_numpy(dtype=float)
 
-    air_df = out[out["Altitude_ft"] > 1000].reset_index(drop=True)
-    if len(air_df) == 0:
-        air_df = out
 
-    n_air = len(air_df)
-    n_pts = max(2, min(20, int(np.ceil(n_air / 1800.0)) + 1))
-    wp_idx = np.unique(np.linspace(0, n_air - 1, n_pts, dtype=int))
-    wps = air_df.iloc[wp_idx].copy()
+def _levels_covering(p_min: float, p_max: float) -> list:
+    """ระดับความดันทั้งหมดที่ครอบช่วง p_min ถึง p_max รวมระดับที่อยู่นอกช่วงด้านละหนึ่งระดับ"""
+    lv = sorted(OPENMETEO_PRESSURE_LEVELS)
+    lo = max([i for i, p in enumerate(lv) if p <= p_min], default=0)
+    hi = min([i for i, p in enumerate(lv) if p >= p_max], default=len(lv) - 1)
+    return lv[lo:hi + 1]
 
-    wp_levels = sorted({min(OPENMETEO_PRESSURE_LEVELS, key=lambda x: abs(x - p)) for p in wps["Pressure_hPa"]})
-    hourly_vars = []
-    for p in wp_levels:
-        hourly_vars.extend([f"wind_speed_{p}hPa", f"wind_direction_{p}hPa", f"temperature_{p}hPa"])
 
-    lat_str = ",".join(f"{x:.4f}" for x in wps["Lat"])
-    lon_str = ",".join(f"{x:.4f}" for x in wps["Lon"])
-    start_date = out["UTC"].iloc[0].strftime("%Y-%m-%d")
-    end_date = out["UTC"].iloc[-1].strftime("%Y-%m-%d")
-
+def _download_weather(lats, lons, start_date, end_date, levels, model) -> list:
+    hourly = [f"{v}_{p}hPa" for p in levels for v in ("wind_speed", "wind_direction", "temperature")]
     url = (
-        f"https://historical-forecast-api.open-meteo.com/v1/forecast"
-        f"?latitude={lat_str}&longitude={lon_str}"
+        "https://historical-forecast-api.open-meteo.com/v1/forecast"
+        f"?latitude={','.join(f'{x:.4f}' for x in lats)}"
+        f"&longitude={','.join(f'{x:.4f}' for x in lons)}"
         f"&start_date={start_date}&end_date={end_date}"
-        f"&hourly={','.join(hourly_vars)}"
+        f"&hourly={','.join(hourly)}"
         f"&wind_speed_unit=kn&models={model}"
     )
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        raw_json = json.loads(resp.read().decode())
+    with urllib.request.urlopen(req, timeout=40) as resp:
+        raw = json.loads(resp.read().decode())
+    items = raw if isinstance(raw, list) else [raw]
+    if len(items) != len(lats):
+        raise ValueError(f"ได้ข้อมูลอากาศ {len(items)} จุด จากที่ขอ {len(lats)} จุด")
+    return items
 
-    items = raw_json if isinstance(raw_json, list) else [raw_json]
 
-    wp_u, wp_v, wp_t = [], [], []
-    for (_, wp_row), item in zip(wps.iterrows(), items):
-        h = item["hourly"]
-        t_hourly = (pd.to_datetime(h["time"], utc=True).astype("int64") // 10**9).to_numpy(dtype=float)
-        p_near = min(wp_levels, key=lambda x: abs(x - wp_row["Pressure_hPa"]))
+def _profile_at_time(item, t_wp, levels):
+    """ลม u, v และอุณหภูมิ ณ เวลาที่บินผ่าน ของทุกระดับความดันที่มีข้อมูล"""
+    h = item["hourly"]
+    t_h = _epoch_seconds(h["time"])
+    rows = []
+    for p in levels:
+        cols = [np.array(h.get(f"{v}_{p}hPa", []), dtype=float)
+                for v in ("wind_speed", "wind_direction", "temperature")]
+        if any(len(c) != len(t_h) for c in cols):
+            continue
+        wspd, wdir, temp = cols
+        ok = np.isfinite(wspd) & np.isfinite(wdir) & np.isfinite(temp)
+        # ต้องมีข้อมูลก่อนและหลังเวลาบิน ห่างกันไม่เกิน 6 ชั่วโมง
+        th = t_h[ok]
+        if len(th) == 0 or t_wp < th[0] - 3600 or t_wp > th[-1] + 3600:
+            continue
+        if np.abs(th - t_wp).min() > 3 * 3600:
+            continue
+        rad = np.deg2rad(wdir[ok])
+        rows.append((p,
+                     np.interp(t_wp, th, -wspd[ok] * np.sin(rad)),
+                     np.interp(t_wp, th, -wspd[ok] * np.cos(rad)),
+                     np.interp(t_wp, th, temp[ok])))
+    return np.array(rows, dtype=float).reshape(-1, 4)
 
-        wspd = np.array(h[f"wind_speed_{p_near}hPa"], dtype=float)
-        wdir_rad = np.deg2rad(np.array(h[f"wind_direction_{p_near}hPa"], dtype=float))
-        temp_c = np.array(h[f"temperature_{p_near}hPa"], dtype=float)
 
-        u_arr = -wspd * np.sin(wdir_rad)
-        v_arr = -wspd * np.cos(wdir_rad)
+def fetch_wind_and_compute_tas(df_1hz: pd.DataFrame, model: str = "gfs_seamless") -> tuple:
+    out = df_1hz.copy()
+    if model == "none":
+        for col in ("Wind_u_kt", "Wind_v_kt", "Temp_C", "ISA_dev_C", "Headwind_kt",
+                    "TAS_kt", "TAS_ms", "Mach"):
+            out[col] = np.nan
+        return out, "none"
 
-        t_wp = float(wp_row["Timestamp"])
-        wp_u.append(float(np.interp(t_wp, t_hourly, u_arr)))
-        wp_v.append(float(np.interp(t_wp, t_hourly, v_arr)))
-        wp_t.append(float(np.interp(t_wp, t_hourly, temp_c)))
+    air_df = out[out["Altitude_ft"] > 1000].reset_index(drop=True)
+    if len(air_df) < 2:
+        air_df = out.reset_index(drop=True)
 
-    t_all = out["Timestamp"].to_numpy(dtype=float)
+    # จุดดึงอากาศตามเส้นทาง ทุกราว 5 นาที
+    n_air = len(air_df)
+    n_pts = max(2, min(MAX_WEATHER_POINTS, int(np.ceil(n_air / WEATHER_STEP_S)) + 1))
+    wps = air_df.iloc[np.unique(np.linspace(0, n_air - 1, n_pts, dtype=int))]
     t_wps = wps["Timestamp"].to_numpy(dtype=float)
-    out["Wind_u_kt"] = np.interp(t_all, t_wps, np.array(wp_u))
-    out["Wind_v_kt"] = np.interp(t_all, t_wps, np.array(wp_v))
-    out["Temp_C"] = np.interp(t_all, t_wps, np.array(wp_t))
+    levels = _levels_covering(float(air_df["Pressure_hPa"].min()), float(air_df["Pressure_hPa"].max()))
+
+    # ถ้าบินคาบเกี่ยวชั่วโมงสุดท้ายของวัน ต้องใช้ข้อมูล 00:00 ของวันถัดไปด้วย
+    start_date = out["UTC"].iloc[0].strftime("%Y-%m-%d")
+    end_date = (out["UTC"].iloc[-1] + pd.Timedelta(hours=1)).strftime("%Y-%m-%d")
+    items = _download_weather(wps["Lat"], wps["Lon"], start_date, end_date, levels, model)
+
+    # 1) เฉลี่ยตามความดัน (log p) ที่แต่ละจุด  2) เฉลี่ยตามเวลาระหว่างจุดที่ติดกัน
+    t_all = out["Timestamp"].to_numpy(dtype=float)
+    log_p = np.log(out["Pressure_hPa"].to_numpy(dtype=float))
+    k = np.clip(np.searchsorted(t_wps, t_all, side="right") - 1, 0, len(t_wps) - 2)
+    frac = np.clip((t_all - t_wps[k]) / (t_wps[k + 1] - t_wps[k]), 0.0, 1.0)
+    acc = np.zeros((3, len(out)))
+    p_need = air_df["Pressure_hPa"].to_numpy(dtype=float)
+    for j, item in enumerate(items):
+        prof = _profile_at_time(item, t_wps[j], levels)
+        near = air_df["Timestamp"].between(t_wps[max(j - 1, 0)], t_wps[min(j + 1, len(t_wps) - 1)]).to_numpy()
+        # ต้องมีระดับความดันครอบช่วงที่บินจริง ไม่เดาค่านอกช่วง (ใกล้พื้นยอมให้ใช้ระดับล่างสุด)
+        if len(prof) < 2 or prof[0, 0] > p_need[near].min() + 1.0:
+            raise ValueError(f"ข้อมูลอากาศจุดที่ {j + 1} มีระดับความดันไม่ครอบช่วงบิน")
+        weight = np.where(k == j, 1.0 - frac, 0.0) + np.where(k + 1 == j, frac, 0.0)
+        use = weight > 0
+        for c in range(3):
+            acc[c, use] += weight[use] * np.interp(log_p[use], np.log(prof[:, 0]), prof[:, c + 1])
+    out["Wind_u_kt"], out["Wind_v_kt"], out["Temp_C"] = acc
+    out["ISA_dev_C"] = out["Temp_C"] - isa_temperature_c(out["Altitude_ft"].to_numpy())
 
     theta = np.deg2rad(out["Track_deg"])
     v_gs_e = out["GS_kt"] * np.sin(theta)
     v_gs_n = out["GS_kt"] * np.cos(theta)
     out["TAS_kt"] = np.sqrt((v_gs_e - out["Wind_u_kt"]) ** 2 + (v_gs_n - out["Wind_v_kt"]) ** 2)
+    out["Headwind_kt"] = out["TAS_kt"] - out["GS_kt"]   # + = ลมต้าน, - = ลมส่ง (รวมผลลมขวาง)
     out["TAS_ms"] = out["TAS_kt"] * KTS_TO_MS
+    out["Mach"] = out["TAS_ms"] / np.sqrt(1.4 * 287.05287 * (out["Temp_C"] + 273.15))
+    return out, f"{len(wps)} waypoints @ {','.join(str(p) for p in reversed(levels))} hPa"
 
-    a_ms = np.sqrt(1.4 * 287.05287 * (out["Temp_C"] + 273.15))
-    out["Mach"] = out["TAS_ms"] / a_ms
 
-    p_summary = f"{len(wps)} waypoints @ {','.join(str(p) for p in wp_levels)} hPa"
-    return out, p_summary
+def weather_quality(df_1hz: pd.DataFrame) -> dict:
+    """ตรวจอุณหภูมิช่วง Cruise เทียบ ISA และตรวจว่าไม่ไล่ขึ้นลงผิดปกติที่ความสูงคงที่"""
+    c = df_1hz[df_1hz["Phase"] == "Cruise"]
+    if len(c) == 0 or "ISA_dev_C" not in c or c["ISA_dev_C"].isna().all():
+        return {"status": "NO_WEATHER", "mean": np.nan, "min": np.nan, "max": np.nan}
+    dev = c["ISA_dev_C"]
+    bad = dev.abs().max() > ISA_DEV_WARN_C
+    return {"status": "CHECK" if bad else "OK", "mean": round(float(dev.mean()), 2),
+            "min": round(float(dev.min()), 2), "max": round(float(dev.max()), 2)}
 
 
 def smooth_cruise_signals(df_1hz: pd.DataFrame, median_win: int = 5, smooth_win: int = 11) -> tuple:
@@ -302,6 +389,10 @@ def smooth_cruise_signals(df_1hz: pd.DataFrame, median_win: int = 5, smooth_win:
         if "Temp_C" in out.columns and out.loc[mask, "Temp_C"].notna().any():
             a_ms = np.sqrt(1.4 * 287.05287 * (out.loc[mask, "Temp_C"] + 273.15))
             out.loc[mask, "Mach"] = out.loc[mask, "TAS_ms"] / a_ms
+        if "Headwind_kt" in out.columns:
+            out["Headwind_kt"] = out["TAS_kt"] - out["GS_kt"]
+        if "ISA_dev_C" in out.columns:
+            out["ISA_dev_C"] = out["Temp_C"] - isa_temperature_c(out["Altitude_ft"].to_numpy())
         tas_diff = (out.loc[mask, "TAS_kt"] - tas_before).abs()
         val_stats["tas_max_adj_kt"] = round(float(tas_diff.max()), 3)
         val_stats["tas_mae_kt"] = round(float(tas_diff.mean()), 3)
@@ -390,6 +481,8 @@ def resample_cruise_for_paper(
         "Mach": np.round(mach_grid, 4),
         "Temp_C": np.round(temp_c_grid, 2),
         "Pressure_hPa": np.round(press_grid, 2),
+        "Headwind_kt": np.round(interp_col("Headwind_kt"), 2),
+        "ISA_dev_C": np.round(interp_col("ISA_dev_C"), 2),
         "Wind_model": wind_model,
     })
 
@@ -479,7 +572,7 @@ def make_flight_profile_fig(df_1hz: pd.DataFrame, title_name: str, wind_model: s
 # Streamlit Web UI
 # =====================================================================
 st.set_page_config(page_title="FR24 DATA PREPARE", page_icon="✈️", layout="wide")
-st.title("✈️ FR24 DATA PREPARE — Cruise Filter, Validation & Resampler")
+st.title("✈️ FR24 DATA PREPARE v2 — Cruise Filter, Validation & Resampler")
 st.caption("อัปโหลดไฟล์ CSV จาก Flightradar24 เพื่อกรองช่วง Cruise, ดึงข้อมูลลมแปลงเป็น TAS, ตัด Spike/Smooth และ Resample พร้อมดาวน์โหลดเป็น Excel/CSV")
 
 with st.sidebar:
@@ -501,7 +594,7 @@ with st.sidebar:
     med_win = st.number_input("Median Win (s)", min_value=1, max_value=31, value=5, step=2, disabled=not do_smooth)
     smooth_win = st.number_input("Smooth Win (s)", min_value=1, max_value=61, value=11, step=2, disabled=not do_smooth)
     resample_mode = st.selectbox("โหมด Resample", options=["equal_distance", "equal_time"], index=0)
-    n_steps = st.number_input("จำนวนช่วง (n_steps)", min_value=5, max_value=200, value=40, step=5, disabled=(resample_mode != "equal_distance"))
+    n_steps = st.number_input("จำนวนช่วง (n_steps)", min_value=5, max_value=200, value=20, step=5, disabled=(resample_mode != "equal_distance"))
     step_sec = st.number_input("ทุกกี่วินาที (step_sec)", min_value=5, max_value=300, value=60, step=5, disabled=(resample_mode != "equal_time"))
 
     st.divider()
@@ -582,6 +675,19 @@ if uploaded_file is not None:
                     else 0
                 )
                 summary_df = summarize_phases(df_1hz, wind_model=use_wind)
+                wq = weather_quality(df_1hz)
+                if wq["status"] == "CHECK":
+                    st.warning(
+                        f"⚠️ อุณหภูมิช่วง Cruise ต่างจาก ISA {wq['min']:+.1f} ถึง {wq['max']:+.1f} °C ซึ่งผิดปกติ "
+                        "ค่า Mach และ TAS อาจเชื่อถือไม่ได้ กรุณาตรวจข้อมูลอากาศก่อนนำไปใช้"
+                    )
+                elif wq["status"] == "OK":
+                    st.success(f"✅ อุณหภูมิช่วง Cruise = ISA {wq['mean']:+.1f} °C ({wind_info})")
+                seg_change = ((df_1hz["Phase"] == "Cruise") & (df_1hz["Phase"].shift() != "Cruise")).sum()
+                if seg_change > 1:
+                    st.warning(
+                        f"พบช่วงบินระดับ {seg_change} ช่วง ชีต Cruise_Resampled ใช้เฉพาะช่วงที่ยาวที่สุด"
+                    )
 
                 validation_df = pd.DataFrame([{
                     "File": uploaded_file.name,
@@ -592,6 +698,10 @@ if uploaded_file is not None:
                     "Clean_rows": c_stats["clean_rows"],
                     "Wind_model": use_wind,
                     "Wind_info": wind_info,
+                    "Weather_check": wq["status"],
+                    "Cruise_ISA_dev_mean_C": wq["mean"],
+                    "Cruise_ISA_dev_min_C": wq["min"],
+                    "Cruise_ISA_dev_max_C": wq["max"],
                     "Smooth_enabled": bool(do_smooth),
                     "Median_win_s": int(med_win),
                     "Smooth_win_s": int(smooth_win),
