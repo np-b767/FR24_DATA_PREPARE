@@ -1,6 +1,11 @@
 # ==============================================================================
-# app_v2.py - FR24 DATA PREPARE (v2)
-# รัน: streamlit run app_v2.py
+# app_v3.py - FR24 DATA PREPARE (v3)
+# รัน: streamlit run app_v3.py
+#
+# สิ่งที่เปลี่ยนจาก v2 (แก้เรื่องเดียว: Cruise_Resampled เก็บ Cruise ไม่ครบ)
+#   - ความสูงแกว่งเล็กน้อยที่ระดับเดิม (ไม่เกิน 300 ft): นับเป็น Cruise ต่อเนื่อง
+#   - เปลี่ยนระดับกลางทาง (ไม่เกิน 4,000 ft ต่อครั้ง): เก็บทุกระดับ รวมช่วงไต่/ลดระดับระหว่างกลาง
+#   - Validation_Log บอกระยะที่ใช้ ระยะช่วงเปลี่ยนระดับ และระยะที่ไม่ได้ใช้
 #
 # สิ่งที่เปลี่ยนจากเวอร์ชันแรก
 #   1. อากาศ: ดึงทุกระดับความดันที่ครอบช่วงบิน ทุกราว 5 นาที แล้วเฉลี่ยตามความดันก่อน
@@ -32,6 +37,8 @@ MAX_WEATHER_POINTS = 60     # จำกัดจำนวนจุดต่อ�
 ISA_DEV_WARN_C = 20.0       # เตือนเมื่ออุณหภูมิช่วง Cruise ต่างจาก ISA เกินค่านี้
 GS_POSITION_TOL_KT = 60.0   # GS ต่างจากความเร็วที่คิดจากตำแหน่งได้ไม่เกินเท่านี้
 FT_TO_M = 0.3048
+LEVEL_TOL_FT = 300.0        # ความสูงแกว่งไม่เกินเท่านี้ ถือว่ายังอยู่ระดับเดิม
+MAX_STEP_FT = 4000.0        # เปลี่ยนระดับไม่เกินเท่านี้ต่อครั้ง ถือว่ายังอยู่ใน Cruise เดียวกัน
 
 
 def bada_isa_pressure_hpa(alt_ft: np.ndarray) -> np.ndarray:
@@ -199,7 +206,58 @@ def classify_phases(df_1hz: pd.DataFrame, rocd_thresh_fpm: float = 100.0,
     ]
     choices = ["Cruise", "Ground / Taxi", "Climb", "Descent"]
     df["Phase"] = np.select(conditions, choices, default="Transition / Level-off")
+    return fill_level_gaps(df)
+
+
+def cruise_runs(df: pd.DataFrame) -> list:
+    """ตำแหน่ง (แถวแรก, แถวสุดท้าย) ของ Cruise แต่ละท่อน เรียงตามเวลา"""
+    m = np.concatenate([[False], (df["Phase"] == "Cruise").to_numpy(), [False]]).astype(int)
+    edge = np.diff(m)
+    return list(zip(np.where(edge == 1)[0], np.where(edge == -1)[0] - 1))
+
+
+def fill_level_gaps(df: pd.DataFrame) -> pd.DataFrame:
+    """ช่องว่างระหว่าง Cruise สองท่อนที่ความสูงแกว่งไม่เกิน LEVEL_TOL_FT ให้นับเป็น Cruise ด้วย"""
+    alt = df["Altitude_ft"].to_numpy(dtype=float)
+    runs = cruise_runs(df)
+    for (_, end), (start, _) in zip(runs[:-1], runs[1:]):
+        if np.ptp(alt[end:start + 1]) <= LEVEL_TOL_FT:
+            df.iloc[end:start + 1, df.columns.get_loc("Phase")] = "Cruise"
     return df
+
+
+def cruise_range(df: pd.DataFrame):
+    """ขอบเขต Cruise ที่ใช้คำนวณ: เริ่มจากท่อนยาวสุด แล้วต่อท่อนข้างเคียงที่เป็นการเปลี่ยนระดับกลางทาง"""
+    runs = cruise_runs(df)
+    if not runs:
+        return None
+    alt = df["Altitude_ft"].to_numpy(dtype=float)
+
+    def same_cruise(a, b):
+        gap = alt[a[1]:b[0] + 1]
+        low, high = min(gap[0], gap[-1]), max(gap[0], gap[-1])
+        return (high - low <= MAX_STEP_FT + LEVEL_TOL_FT
+                and gap.min() >= low - LEVEL_TOL_FT and gap.max() <= high + LEVEL_TOL_FT)
+
+    first = last = max(range(len(runs)), key=lambda i: runs[i][1] - runs[i][0])
+    while first > 0 and same_cruise(runs[first - 1], runs[first]):
+        first -= 1
+    while last < len(runs) - 1 and same_cruise(runs[last], runs[last + 1]):
+        last += 1
+    return runs[first][0], runs[last][1]
+
+
+def cruise_coverage(df: pd.DataFrame) -> dict:
+    """ระยะที่ใช้ใน Cruise_Resampled / ช่วงเปลี่ยนระดับที่รวมอยู่ / Cruise ที่ไม่ได้ใช้ [NM]"""
+    rng = cruise_range(df)
+    if rng is None:
+        return {"used": 0.0, "step": 0.0, "left_out": 0.0}
+    dist = lambda a, b: compute_geodesic_km(df.iloc[a:b + 1]) / 1.852
+    runs = cruise_runs(df)
+    inside = sum(dist(a, b) for a, b in runs if rng[0] <= a and b <= rng[1])
+    used = dist(*rng)
+    return {"used": round(used, 2), "step": round(used - inside, 2),
+            "left_out": round(sum(dist(a, b) for a, b in runs) - inside, 2)}
 
 
 def compute_geodesic_km(df_seg: pd.DataFrame) -> float:
@@ -412,13 +470,10 @@ def resample_cruise_for_paper(
     wind_model: str = "none",
     max_accel_ms2: float = 0.5,
 ) -> pd.DataFrame:
-    mask = df_1hz["Phase"] == "Cruise"
-    if not mask.any():
+    rng = cruise_range(df_1hz)
+    if rng is None:
         return pd.DataFrame()
-
-    seg_ids = (mask != mask.shift()).cumsum()
-    cruise_segs = [grp for _, grp in df_1hz[mask].groupby(seg_ids[mask])]
-    c_df = max(cruise_segs, key=len).copy().reset_index(drop=True)
+    c_df = df_1hz.iloc[rng[0]:rng[1] + 1].copy().reset_index(drop=True)
 
     c_df["time_s"] = c_df["Timestamp"].to_numpy(dtype=float) - float(c_df["Timestamp"].iloc[0])
     c_df["dist_NM"] = compute_cumulative_dist_nm(c_df)
@@ -572,7 +627,7 @@ def make_flight_profile_fig(df_1hz: pd.DataFrame, title_name: str, wind_model: s
 # Streamlit Web UI
 # =====================================================================
 st.set_page_config(page_title="FR24 DATA PREPARE", page_icon="✈️", layout="wide")
-st.title("✈️ FR24 DATA PREPARE v2 — Cruise Filter, Validation & Resampler")
+st.title("✈️ FR24 DATA PREPARE v3 — Cruise Filter, Validation & Resampler")
 st.caption("อัปโหลดไฟล์ CSV จาก Flightradar24 เพื่อกรองช่วง Cruise, ดึงข้อมูลลมแปลงเป็น TAS, ตัด Spike/Smooth และ Resample พร้อมดาวน์โหลดเป็น Excel/CSV")
 
 with st.sidebar:
@@ -683,10 +738,16 @@ if uploaded_file is not None:
                     )
                 elif wq["status"] == "OK":
                     st.success(f"✅ อุณหภูมิช่วง Cruise = ISA {wq['mean']:+.1f} °C ({wind_info})")
-                seg_change = ((df_1hz["Phase"] == "Cruise") & (df_1hz["Phase"].shift() != "Cruise")).sum()
-                if seg_change > 1:
+                cover = cruise_coverage(df_1hz)
+                if cover["step"] > 0:
+                    st.info(
+                        f"เที่ยวนี้เปลี่ยนระดับกลางทาง Cruise_Resampled รวมช่วงไต่/ลดระดับ {cover['step']:.1f} NM ไว้ด้วย "
+                        "แต่โมเดลไม่คิดน้ำมันส่วนเพิ่มจากการไต่"
+                    )
+                if cover["left_out"] > 0:
                     st.warning(
-                        f"พบช่วงบินระดับ {seg_change} ช่วง ชีต Cruise_Resampled ใช้เฉพาะช่วงที่ยาวที่สุด"
+                        f"มีช่วงบินระดับ {cover['left_out']:.1f} NM ที่ไม่ได้ใช้ใน Cruise_Resampled "
+                        f"เพราะความสูงห่างจาก Cruise หลักเกิน {MAX_STEP_FT:,.0f} ft หรือไม่ต่อเนื่องกัน"
                     )
 
                 validation_df = pd.DataFrame([{
@@ -712,6 +773,9 @@ if uploaded_file is not None:
                     "Resample_mode": resample_mode,
                     "Resampled_points": len(cruise_resampled_df),
                     "Accel_CHECK_points": accel_check_pts,
+                    "Cruise_used_NM": cover["used"],
+                    "Cruise_step_NM": cover["step"],
+                    "Cruise_left_out_NM": cover["left_out"],
                 }])
 
                 base_name = uploaded_file.name.rsplit(".", 1)[0]
