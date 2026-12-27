@@ -1,6 +1,11 @@
 # ==============================================================================
-# app_v3.py - FR24 DATA PREPARE (v3)
-# รัน: streamlit run app_v3.py
+# app_v4.py - FR24 DATA PREPARE (v4)
+# รัน: streamlit run app_v4.py
+#
+# สิ่งที่เปลี่ยนจาก v3 (วิธีคลีนและตัวเลขเหมือนเดิม)
+#   - อัปโหลด CSV ได้หลายเที่ยวบินพร้อมกัน ได้ไฟล์ _analysis.xlsx แยกรายเที่ยว และโหลดรวมเป็น ZIP
+#   - เที่ยวไหนมีปัญหา จะข้ามเฉพาะเที่ยวนั้น เที่ยวอื่นทำต่อ
+#   - เว็บอากาศจำกัดจำนวนครั้งต่อนาที: รอแล้วลองใหม่ให้เอง กดรันซ้ำจะไม่ดึงเที่ยวที่เสร็จแล้วใหม่
 #
 # สิ่งที่เปลี่ยนจาก v2 (แก้เรื่องเดียว: Cruise_Resampled เก็บ Cruise ไม่ครบ)
 #   - ความสูงแกว่งเล็กน้อยที่ระดับเดิม (ไม่เกิน 300 ft): นับเป็น Cruise ต่อเนื่อง
@@ -16,9 +21,13 @@
 #   5. ไฟล์ผลลัพธ์: เพิ่ม Headwind_kt และ ISA_dev_C ให้โค้ด CI ใช้
 #   6. จำนวนช่วงเริ่มต้นเป็น 20
 # ==============================================================================
+import hashlib
 import io
 import json
+import time
+import urllib.error
 import urllib.request
+import zipfile
 from datetime import datetime, timezone
 
 import matplotlib.dates as mdates
@@ -33,6 +42,8 @@ OPENMETEO_PRESSURE_LEVELS = [1000, 925, 850, 700, 600, 500, 400, 300, 250, 200, 
 ALL_PHASES = ["Cruise", "Climb", "Descent", "Ground / Taxi", "Transition / Level-off"]
 KTS_TO_MS = 1852.0 / 3600.0
 WEATHER_STEP_S = 300        # ระยะห่างระหว่างจุดดึงอากาศ [s]
+WEATHER_TRIES = 3           # ลองดึงอากาศไม่เกินกี่ครั้งต่อเที่ยว
+WEATHER_WAIT_S = 61         # รอเมื่อเกินโควตารายนาทีของเว็บอากาศ [s]
 MAX_WEATHER_POINTS = 60     # จำกัดจำนวนจุดต่อเที่ยวบิน (เที่ยวบินยาวจะเว้นห่างขึ้นเอง)
 ISA_DEV_WARN_C = 20.0       # เตือนเมื่ออุณหภูมิช่วง Cruise ต่างจาก ISA เกินค่านี้
 GS_POSITION_TOL_KT = 60.0   # GS ต่างจากความเร็วที่คิดจากตำแหน่งได้ไม่เกินเท่านี้
@@ -308,8 +319,18 @@ def _download_weather(lats, lons, start_date, end_date, levels, model) -> list:
         f"&wind_speed_unit=kn&models={model}"
     )
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=40) as resp:
-        raw = json.loads(resp.read().decode())
+    for attempt in range(WEATHER_TRIES):
+        try:
+            with urllib.request.urlopen(req, timeout=40) as resp:
+                raw = json.loads(resp.read().decode())
+            break
+        except urllib.error.HTTPError as err:
+            # 429 = เรียกถี่เกินกำหนด ถ้าเป็นโควตารายนาทีให้รอแล้วลองใหม่ (รายชั่วโมง/รายวันรอไม่ไหว)
+            reason = err.read().decode(errors="replace")
+            long_limit = "hourly" in reason.lower() or "daily" in reason.lower()
+            if err.code != 429 or long_limit or attempt == WEATHER_TRIES - 1:
+                raise ValueError(f"เว็บอากาศตอบ {err.code}: {reason[:200]}") from err
+            time.sleep(WEATHER_WAIT_S)
     items = raw if isinstance(raw, list) else [raw]
     if len(items) != len(lats):
         raise ValueError(f"ได้ข้อมูลอากาศ {len(items)} จุด จากที่ขอ {len(lats)} จุด")
@@ -627,8 +648,8 @@ def make_flight_profile_fig(df_1hz: pd.DataFrame, title_name: str, wind_model: s
 # Streamlit Web UI
 # =====================================================================
 st.set_page_config(page_title="FR24 DATA PREPARE", page_icon="✈️", layout="wide")
-st.title("✈️ FR24 DATA PREPARE v3 — Cruise Filter, Validation & Resampler")
-st.caption("อัปโหลดไฟล์ CSV จาก Flightradar24 เพื่อกรองช่วง Cruise, ดึงข้อมูลลมแปลงเป็น TAS, ตัด Spike/Smooth และ Resample พร้อมดาวน์โหลดเป็น Excel/CSV")
+st.title("✈️ FR24 DATA PREPARE v4 — Cruise Filter, Validation & Resampler")
+st.caption("อัปโหลดไฟล์ CSV จาก Flightradar24 ได้หลายเที่ยวบินพร้อมกัน เพื่อกรองช่วง Cruise, ดึงข้อมูลลมแปลงเป็น TAS, ตัด Spike/Smooth และ Resample พร้อมดาวน์โหลดเป็น Excel/CSV")
 
 with st.sidebar:
     st.header("⚙️ ตั้งค่าการประมวลผล")
@@ -661,185 +682,277 @@ with st.sidebar:
     )
     split_sheets = st.checkbox("แยก Sheet ตามเฟส", value=True)
 
-uploaded_file = st.file_uploader("📄 เลือกไฟล์ข้อมูล Flightradar24 (.csv)", type=["csv"])
+def process_flight(file_name: str, data: bytes) -> dict:
+    """คลีนหนึ่งเที่ยวบินด้วยค่าที่ตั้งในแถบด้านซ้าย แล้วคืนตาราง กราฟ ไฟล์ และข้อความแจ้งเตือน"""
+    messages = []
 
-if uploaded_file is not None:
-    if st.button("🚀 Run Filter & Analyze", type="primary", use_container_width=True):
-        if not selected_phases:
-            st.error("กรุณาเลือกอย่างน้อย 1 เฟสในแถบด้านซ้ายก่อนกดรันครับ")
-            st.stop()
+    def say(kind, text):
+        messages.append((kind, text))
 
-        with st.spinner("กำลังอ่านข้อมูล คลีน และประมวลผลช่วง Cruise ..."):
-            try:
-                uploaded_file.seek(0)
-                df_clean, c_stats = load_and_clean_fr24(uploaded_file)
-                df_1hz = resample_1hz(df_clean)
+    df_clean, c_stats = load_and_clean_fr24(io.BytesIO(data))
+    df_1hz = resample_1hz(df_clean)
 
-                if auto_mode:
-                    tuned = auto_tune_parameters(df_1hz)
-                    use_rocd = tuned["rocd_thresh"]
-                    use_alt = tuned["min_alt"]
-                    use_dur = tuned["min_dur"]
-                    use_wind = tuned["wind_model"]
-                    st.info(
-                        f"🤖 **Auto Mode:** Max Alt={tuned['max_alt']:.0f} ft | Airborne={tuned['airborne_min']} min | "
-                        f"Flight Age={tuned['flight_age_days']} วัน → ตั้งค่า: ROCD={use_rocd} fpm, "
-                        f"Min Alt={use_alt} ft, Min Dur={use_dur} s, Wind={use_wind}"
-                    )
-                else:
-                    use_rocd, use_alt, use_dur, use_wind = int(rocd_limit), int(min_alt), int(min_dur), wind_choice
+    if auto_mode:
+        tuned = auto_tune_parameters(df_1hz)
+        use_rocd = tuned["rocd_thresh"]
+        use_alt = tuned["min_alt"]
+        use_dur = tuned["min_dur"]
+        use_wind = tuned["wind_model"]
+        say("info",
+            f"🤖 **Auto Mode:** Max Alt={tuned['max_alt']:.0f} ft | Airborne={tuned['airborne_min']} min | "
+            f"Flight Age={tuned['flight_age_days']} วัน → ตั้งค่า: ROCD={use_rocd} fpm, "
+            f"Min Alt={use_alt} ft, Min Dur={use_dur} s, Wind={use_wind}"
+        )
+    else:
+        use_rocd, use_alt, use_dur, use_wind = int(rocd_limit), int(min_alt), int(min_dur), wind_choice
 
-                df_1hz = classify_phases(df_1hz, use_rocd, use_alt, use_dur)
+    df_1hz = classify_phases(df_1hz, use_rocd, use_alt, use_dur)
 
-                wind_info = "none"
-                if use_wind != "none":
-                    try:
-                        df_1hz, wind_info = fetch_wind_and_compute_tas(df_1hz, model=use_wind)
-                    except Exception as wind_err:
-                        st.warning(f"ดึงข้อมูลลมไม่สำเร็จ ({wind_err}) → ข้ามไปใช้เฉพาะ GS แทน")
-                        use_wind = "none"
-                        df_1hz, wind_info = fetch_wind_and_compute_tas(df_1hz, model="none")
-                else:
-                    df_1hz, wind_info = fetch_wind_and_compute_tas(df_1hz, model="none")
+    wind_info = "none"
+    weather_failed = False
+    if use_wind != "none":
+        try:
+            df_1hz, wind_info = fetch_wind_and_compute_tas(df_1hz, model=use_wind)
+        except Exception as wind_err:
+            say("warning", f"ดึงข้อมูลลมไม่สำเร็จ ({wind_err}) → เที่ยวนี้มีเฉพาะ GS ยังใช้หา CI ไม่ได้ กดรันอีกครั้งภายหลัง")
+            weather_failed = True
+            use_wind = "none"
+            df_1hz, wind_info = fetch_wind_and_compute_tas(df_1hz, model="none")
+    else:
+        df_1hz, wind_info = fetch_wind_and_compute_tas(df_1hz, model="none")
 
-                val_stats = {
-                    "cruise_pts_smoothed": 0,
-                    "alt_max_adj_ft": 0.0,
-                    "gs_max_adj_kt": 0.0,
-                    "tas_max_adj_kt": 0.0,
-                    "tas_mae_kt": 0.0,
-                }
-                if do_smooth:
-                    df_1hz, val_stats = smooth_cruise_signals(
-                        df_1hz, median_win=int(med_win), smooth_win=int(smooth_win)
-                    )
-                else:
-                    df_1hz["GS_kt_raw"] = df_1hz["GS_kt"]
-                    df_1hz["TAS_kt_raw"] = df_1hz["TAS_kt"] if "TAS_kt" in df_1hz.columns else np.nan
+    val_stats = {
+        "cruise_pts_smoothed": 0,
+        "alt_max_adj_ft": 0.0,
+        "gs_max_adj_kt": 0.0,
+        "tas_max_adj_kt": 0.0,
+        "tas_mae_kt": 0.0,
+    }
+    if do_smooth:
+        df_1hz, val_stats = smooth_cruise_signals(
+            df_1hz, median_win=int(med_win), smooth_win=int(smooth_win)
+        )
+    else:
+        df_1hz["GS_kt_raw"] = df_1hz["GS_kt"]
+        df_1hz["TAS_kt_raw"] = df_1hz["TAS_kt"] if "TAS_kt" in df_1hz.columns else np.nan
 
-                cruise_resampled_df = resample_cruise_for_paper(
-                    df_1hz,
-                    mode=resample_mode,
-                    n_steps=int(n_steps),
-                    step_sec=int(step_sec),
-                    wind_model=use_wind,
-                )
-                accel_check_pts = (
-                    int((cruise_resampled_df["accel_flag"] == "CHECK").sum())
-                    if len(cruise_resampled_df) > 0
-                    else 0
-                )
-                summary_df = summarize_phases(df_1hz, wind_model=use_wind)
-                wq = weather_quality(df_1hz)
-                if wq["status"] == "CHECK":
-                    st.warning(
-                        f"⚠️ อุณหภูมิช่วง Cruise ต่างจาก ISA {wq['min']:+.1f} ถึง {wq['max']:+.1f} °C ซึ่งผิดปกติ "
-                        "ค่า Mach และ TAS อาจเชื่อถือไม่ได้ กรุณาตรวจข้อมูลอากาศก่อนนำไปใช้"
-                    )
-                elif wq["status"] == "OK":
-                    st.success(f"✅ อุณหภูมิช่วง Cruise = ISA {wq['mean']:+.1f} °C ({wind_info})")
-                cover = cruise_coverage(df_1hz)
-                if cover["step"] > 0:
-                    st.info(
-                        f"เที่ยวนี้เปลี่ยนระดับกลางทาง Cruise_Resampled รวมช่วงไต่/ลดระดับ {cover['step']:.1f} NM ไว้ด้วย "
-                        "แต่โมเดลไม่คิดน้ำมันส่วนเพิ่มจากการไต่"
-                    )
-                if cover["left_out"] > 0:
-                    st.warning(
-                        f"มีช่วงบินระดับ {cover['left_out']:.1f} NM ที่ไม่ได้ใช้ใน Cruise_Resampled "
-                        f"เพราะความสูงห่างจาก Cruise หลักเกิน {MAX_STEP_FT:,.0f} ft หรือไม่ต่อเนื่องกัน"
-                    )
+    cruise_resampled_df = resample_cruise_for_paper(
+        df_1hz,
+        mode=resample_mode,
+        n_steps=int(n_steps),
+        step_sec=int(step_sec),
+        wind_model=use_wind,
+    )
+    accel_check_pts = (
+        int((cruise_resampled_df["accel_flag"] == "CHECK").sum())
+        if len(cruise_resampled_df) > 0
+        else 0
+    )
+    summary_df = summarize_phases(df_1hz, wind_model=use_wind)
+    wq = weather_quality(df_1hz)
+    if wq["status"] == "CHECK":
+        say("warning",
+            f"⚠️ อุณหภูมิช่วง Cruise ต่างจาก ISA {wq['min']:+.1f} ถึง {wq['max']:+.1f} °C ซึ่งผิดปกติ "
+            "ค่า Mach และ TAS อาจเชื่อถือไม่ได้ กรุณาตรวจข้อมูลอากาศก่อนนำไปใช้"
+        )
+    elif wq["status"] == "OK":
+        say("success", f"✅ อุณหภูมิช่วง Cruise = ISA {wq['mean']:+.1f} °C ({wind_info})")
+    cover = cruise_coverage(df_1hz)
+    if cover["step"] > 0:
+        say("info",
+            f"เที่ยวนี้เปลี่ยนระดับกลางทาง Cruise_Resampled รวมช่วงไต่/ลดระดับ {cover['step']:.1f} NM ไว้ด้วย "
+            "แต่โมเดลไม่คิดน้ำมันส่วนเพิ่มจากการไต่"
+        )
+    if cover["left_out"] > 0:
+        say("warning",
+            f"มีช่วงบินระดับ {cover['left_out']:.1f} NM ที่ไม่ได้ใช้ใน Cruise_Resampled "
+            f"เพราะความสูงห่างจาก Cruise หลักเกิน {MAX_STEP_FT:,.0f} ft หรือไม่ต่อเนื่องกัน"
+        )
 
-                validation_df = pd.DataFrame([{
-                    "File": uploaded_file.name,
-                    "Raw_rows": c_stats["raw_rows"],
-                    "Dropped_NA_Dup": c_stats["dropped_na_dup"],
-                    "Alt_spikes_removed": c_stats["alt_spikes_removed"],
-                    "Spd_spikes_removed": c_stats["spd_spikes_removed"],
-                    "Clean_rows": c_stats["clean_rows"],
-                    "Wind_model": use_wind,
-                    "Wind_info": wind_info,
-                    "Weather_check": wq["status"],
-                    "Cruise_ISA_dev_mean_C": wq["mean"],
-                    "Cruise_ISA_dev_min_C": wq["min"],
-                    "Cruise_ISA_dev_max_C": wq["max"],
-                    "Smooth_enabled": bool(do_smooth),
-                    "Median_win_s": int(med_win),
-                    "Smooth_win_s": int(smooth_win),
-                    "Cruise_Alt_max_adj_ft": val_stats["alt_max_adj_ft"],
-                    "Cruise_GS_max_adj_kt": val_stats["gs_max_adj_kt"],
-                    "Cruise_TAS_max_adj_kt": val_stats["tas_max_adj_kt"],
-                    "Cruise_TAS_MAE_kt": val_stats["tas_mae_kt"],
-                    "Resample_mode": resample_mode,
-                    "Resampled_points": len(cruise_resampled_df),
-                    "Accel_CHECK_points": accel_check_pts,
-                    "Cruise_used_NM": cover["used"],
-                    "Cruise_step_NM": cover["step"],
-                    "Cruise_left_out_NM": cover["left_out"],
-                }])
+    validation_df = pd.DataFrame([{
+        "File": file_name,
+        "Raw_rows": c_stats["raw_rows"],
+        "Dropped_NA_Dup": c_stats["dropped_na_dup"],
+        "Alt_spikes_removed": c_stats["alt_spikes_removed"],
+        "Spd_spikes_removed": c_stats["spd_spikes_removed"],
+        "Clean_rows": c_stats["clean_rows"],
+        "Wind_model": use_wind,
+        "Wind_info": wind_info,
+        "Weather_check": wq["status"],
+        "Cruise_ISA_dev_mean_C": wq["mean"],
+        "Cruise_ISA_dev_min_C": wq["min"],
+        "Cruise_ISA_dev_max_C": wq["max"],
+        "Smooth_enabled": bool(do_smooth),
+        "Median_win_s": int(med_win),
+        "Smooth_win_s": int(smooth_win),
+        "Cruise_Alt_max_adj_ft": val_stats["alt_max_adj_ft"],
+        "Cruise_GS_max_adj_kt": val_stats["gs_max_adj_kt"],
+        "Cruise_TAS_max_adj_kt": val_stats["tas_max_adj_kt"],
+        "Cruise_TAS_MAE_kt": val_stats["tas_mae_kt"],
+        "Resample_mode": resample_mode,
+        "Resampled_points": len(cruise_resampled_df),
+        "Accel_CHECK_points": accel_check_pts,
+        "Cruise_used_NM": cover["used"],
+        "Cruise_step_NM": cover["step"],
+        "Cruise_left_out_NM": cover["left_out"],
+    }])
 
-                base_name = uploaded_file.name.rsplit(".", 1)[0]
-                xlsx_bytes = build_excel_bytes(
-                    df_1hz, summary_df, cruise_resampled_df, validation_df, selected_phases, split_sheets
-                )
-                csv_bytes = (
-                    cruise_resampled_df.to_csv(index=False).encode("utf-8-sig")
-                    if len(cruise_resampled_df) > 0
-                    else None
-                )
+    xlsx_bytes = build_excel_bytes(
+        df_1hz, summary_df, cruise_resampled_df, validation_df, selected_phases, split_sheets
+    )
+    csv_bytes = (
+        cruise_resampled_df.to_csv(index=False).encode("utf-8-sig")
+        if len(cruise_resampled_df) > 0
+        else None
+    )
 
-                # แสดง Metrics หลัก
-                cruise_row = summary_df[summary_df["Phase"] == "Cruise"]
-                c1, c2, c3, c4 = st.columns(4)
-                if len(cruise_row) > 0:
-                    cr = cruise_row.iloc[0]
-                    c1.metric("Cruise Time", f"{cr['Duration_min']:.2f} min")
-                    c2.metric("Cruise Distance", f"{cr['Distance_NM']:.2f} NM")
-                    mean_speed_label = "Mean TAS" if use_wind != "none" else "Mean GS"
-                    mean_speed_val = f"{cr['Mean_TAS_kt']:.2f} kt" if use_wind != "none" else f"{cr['Mean_GS_kt']:.2f} kt"
-                    c3.metric(mean_speed_label, mean_speed_val)
-                    c4.metric("accel_flag (CHECK)", f"{accel_check_pts} จุด")
-                else:
-                    st.warning("ไม่พบช่วง Cruise ตามเกณฑ์ที่กำหนด ลองปิด Auto Mode แล้วลด Min Cruise Alt / Min Duration")
+    fig = make_flight_profile_fig(df_1hz, file_name, use_wind)
+    png = io.BytesIO()
+    fig.savefig(png, format="png", dpi=130, bbox_inches="tight")
+    plt.close(fig)
+    return {
+        "messages": messages, "weather_failed": weather_failed, "wind": use_wind, "cover": cover,
+        "summary": summary_df, "validation": validation_df, "cruise": cruise_resampled_df,
+        "accel_check": accel_check_pts, "xlsx": xlsx_bytes, "csv": csv_bytes, "png": png.getvalue(),
+    }
 
-                # แท็บผลลัพธ์
-                tab_plot, tab_summary, tab_val, tab_cruise = st.tabs(
-                    ["📈 Flight Profile", "📊 Summary", "🧹 Validation Log", "📐 Cruise Resampled"]
-                )
-                with tab_plot:
-                    fig = make_flight_profile_fig(df_1hz, uploaded_file.name, use_wind)
-                    st.pyplot(fig)
-                    plt.close(fig)
-                with tab_summary:
-                    st.dataframe(summary_df, use_container_width=True)
-                with tab_val:
-                    st.dataframe(validation_df, use_container_width=True)
-                with tab_cruise:
-                    if len(cruise_resampled_df) > 0:
-                        st.dataframe(cruise_resampled_df, use_container_width=True)
-                    else:
-                        st.info("ไม่มีข้อมูล Cruise ที่ resample ได้")
 
-                # ปุ่มดาวน์โหลด
-                st.divider()
-                d1, d2 = st.columns(2)
-                d1.download_button(
-                    label="💾 ดาวน์โหลด Excel (_analysis.xlsx)",
-                    data=xlsx_bytes,
-                    file_name=f"{base_name}_analysis.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True,
-                )
-                if csv_bytes is not None:
-                    d2.download_button(
-                        label="📄 ดาวน์โหลด Cruise CSV (_cruise_resampled.csv)",
-                        data=csv_bytes,
-                        file_name=f"{base_name}_cruise_resampled.csv",
-                        mime="text/csv",
-                        use_container_width=True,
-                    )
+def show_flight(base_name: str, res: dict):
+    """แสดงผลของหนึ่งเที่ยวบิน"""
+    for kind, text in res["messages"]:
+        getattr(st, kind)(text)
 
-            except Exception as exc:
-                st.error(f"เกิดข้อผิดพลาด: {exc}")
-else:
+    # แสดง Metrics หลัก
+    cruise_row = res["summary"][res["summary"]["Phase"] == "Cruise"]
+    c1, c2, c3, c4 = st.columns(4)
+    if len(cruise_row) > 0:
+        cr = cruise_row.iloc[0]
+        c1.metric("Cruise Time", f"{cr['Duration_min']:.2f} min")
+        c2.metric("Cruise Distance", f"{cr['Distance_NM']:.2f} NM")
+        mean_speed_label = "Mean TAS" if res["wind"] != "none" else "Mean GS"
+        mean_speed_val = f"{cr['Mean_TAS_kt']:.2f} kt" if res["wind"] != "none" else f"{cr['Mean_GS_kt']:.2f} kt"
+        c3.metric(mean_speed_label, mean_speed_val)
+        c4.metric("accel_flag (CHECK)", f"{res['accel_check']} จุด")
+    else:
+        st.warning("ไม่พบช่วง Cruise ตามเกณฑ์ที่กำหนด ลองปิด Auto Mode แล้วลด Min Cruise Alt / Min Duration")
+
+    # แท็บผลลัพธ์
+    tab_plot, tab_summary, tab_val, tab_cruise = st.tabs(
+        ["📈 Flight Profile", "📊 Summary", "🧹 Validation Log", "📐 Cruise Resampled"]
+    )
+    with tab_plot:
+        st.image(res["png"])
+    with tab_summary:
+        st.dataframe(res["summary"], use_container_width=True)
+    with tab_val:
+        st.dataframe(res["validation"], use_container_width=True)
+    with tab_cruise:
+        if len(res["cruise"]) > 0:
+            st.dataframe(res["cruise"], use_container_width=True)
+        else:
+            st.info("ไม่มีข้อมูล Cruise ที่ resample ได้")
+
+    # ปุ่มดาวน์โหลด
+    st.divider()
+    d1, d2 = st.columns(2)
+    d1.download_button(
+        label="💾 ดาวน์โหลด Excel (_analysis.xlsx)",
+        data=res["xlsx"],
+        file_name=f"{base_name}_analysis.xlsx",
+        key=f"xlsx_{base_name}",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
+    if res["csv"] is not None:
+        d2.download_button(
+            label="📄 ดาวน์โหลด Cruise CSV (_cruise_resampled.csv)",
+            data=res["csv"],
+            file_name=f"{base_name}_cruise_resampled.csv",
+            key=f"csv_{base_name}",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+
+def overview_row(base_name: str, res: dict) -> dict:
+    """หนึ่งแถวในตารางรวมทุกเที่ยว"""
+    if "error" in res:
+        return {"เที่ยวบิน": base_name, "สถานะ": f"❌ {res['error']}"}
+    if len(res["cruise"]) == 0:
+        return {"เที่ยวบิน": base_name, "สถานะ": "❌ ไม่พบช่วง Cruise"}
+    status = "✅ พร้อมใช้"
+    if res["weather_failed"]:
+        status = "⚠️ ไม่มีข้อมูลลม กดรันอีกครั้งภายหลัง"
+    elif res["validation"]["Weather_check"].iloc[0] == "CHECK" or res["cover"]["left_out"] > 0 or res["accel_check"] > 0:
+        status = "⚠️ เปิดดูคำเตือนของเที่ยวนี้"
+    c = res["cruise"]
+    return {
+        "เที่ยวบิน": base_name, "สถานะ": status,
+        "Cruise (NM)": round(float(c["dist_NM"].iloc[-1]), 2),
+        "เวลา (นาที)": round(float(c["time_s"].iloc[-1]) / 60.0, 2),
+        "ความสูงกลาง (ft)": round(float(c["Altitude_ft"].median())),
+        "Mach เฉลี่ย": round(float(c["Mach"].mean()), 4),
+    }
+
+
+uploaded_files = st.file_uploader(
+    "📄 เลือกไฟล์ข้อมูล Flightradar24 (.csv) เลือกได้หลายไฟล์", type=["csv"], accept_multiple_files=True
+)
+if not uploaded_files:
     st.info("กรุณาอัปโหลดไฟล์ CSV จาก Flightradar24 เพื่อเริ่มต้นครับ")
+
+if uploaded_files and st.button("🚀 Run Filter & Analyze", type="primary", use_container_width=True):
+    if not selected_phases:
+        st.error("กรุณาเลือกอย่างน้อย 1 เฟสในแถบด้านซ้ายก่อนกดรันครับ")
+        st.stop()
+
+    settings = repr((auto_mode, rocd_limit, min_alt, min_dur, wind_choice, do_smooth, med_win, smooth_win,
+                     resample_mode, n_steps, step_sec, selected_phases, split_sheets))
+    done = st.session_state.get("done", {})     # เที่ยวที่เสร็จแล้วด้วยไฟล์และค่าตั้งเดิม ไม่ต้องทำซ้ำ
+    results, new_done = {}, {}
+    bar = st.progress(0.0)
+    for i, up in enumerate(uploaded_files):
+        bar.progress(i / len(uploaded_files), text=f"กำลังทำ {up.name} ({i + 1}/{len(uploaded_files)}) "
+                                                   "ถ้าเว็บอากาศจำกัดจำนวนครั้ง จะรอราว 1 นาทีแล้วลองใหม่")
+        data = up.getvalue()
+        key = hashlib.sha256(data + up.name.encode() + settings.encode()).hexdigest()
+        base = up.name.rsplit(".", 1)[0]
+        name, n = base, 2
+        while name in results:                  # ชื่อไฟล์ซ้ำ: เติม _2, _3 ไม่ให้ทับกัน
+            name, n = f"{base}_{n}", n + 1
+        try:
+            res = done.get(key) or process_flight(up.name, data)
+            if not res["weather_failed"]:
+                new_done[key] = res
+        except Exception as exc:
+            res = {"error": str(exc)}
+        results[name] = res
+    bar.empty()
+    st.session_state["done"], st.session_state["results"] = new_done, results
+
+# ผลล่าสุดเก็บไว้ใน session จึงไม่หายเมื่อกดดาวน์โหลด
+results = st.session_state.get("results", {}) if uploaded_files else {}
+if results:
+    st.subheader(f"ผลรวม {len(results)} เที่ยวบิน")
+    st.dataframe(pd.DataFrame([overview_row(k, v) for k, v in results.items()]), use_container_width=True, hide_index=True)
+
+    ready = {k: v for k, v in results.items() if "error" not in v and not v["weather_failed"] and len(v["cruise"]) > 0}
+    if len(results) > 1 and ready:
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for k, v in ready.items():
+                zf.writestr(f"{k}_analysis.xlsx", v["xlsx"])
+        st.download_button(
+            label=f"📦 ดาวน์โหลด Excel ทั้งหมด {len(ready)} เที่ยว (.zip)",
+            data=zip_buf.getvalue(), file_name="analysis_all.zip", mime="application/zip",
+            key="zip_all", type="primary", use_container_width=True,
+        )
+        if len(ready) < len(results):
+            st.caption("ZIP มีเฉพาะเที่ยวที่ข้อมูลครบ เที่ยวที่ไม่สำเร็จหรือไม่มีข้อมูลลมไม่ได้รวมไว้")
+
+    for k, v in results.items():
+        with st.expander(f"✈️ {k}", expanded=len(results) == 1):
+            if "error" in v:
+                st.error(f"เกิดข้อผิดพลาด: {v['error']}")
+            else:
+                show_flight(k, v)
